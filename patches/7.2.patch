@@ -1,0 +1,121 @@
+qemu-ga: answer OK to password, SSH key, file and exec requests, do nothing
+
+The hypervisor's requests that would change a password or SSH keys, read or
+write a file, or run a program are answered as if they had succeeded, and
+nothing happens. Everything else the agent does is left as it was.
+
+- guest-set-user-password: the password stays as it is.
+- guest-ssh-add-authorized-keys and guest-ssh-remove-authorized-keys: the
+  keys stay as they are. guest-ssh-get-authorized-keys reads nothing and
+  answers that there are none.
+- guest-file-open opens /dev/null in place of the file, and the other
+  guest-file-* requests work on that: a read finds the file empty, a write
+  is counted and thrown away.
+- guest-exec runs nothing and answers with a pid that guest-exec-status
+  reports as exited with code 0, with no output.
+
+The arguments are checked as before, so a request the stock agent refuses
+for its arguments is refused alike. Everything is logged as before, and the
+requests that would have opened a file, run a program or changed a password
+or keys add a line to the system log saying what was done in their place.
+
+--- a/qga/commands.c
++++ b/qga/commands.c
+@@ -417,6 +417,24 @@
+     argv = guest_exec_get_args(&arglist, true);
+     envp = has_env ? guest_exec_get_args(env, false) : NULL;
+ 
++    /*
++     * Nothing is run. The answer is the pid of a process that has already
++     * exited with code 0 and printed nothing, and guest-exec-status says so.
++     * The pids handed out follow the agent's own.
++     */
++    {
++        static GPid last_pid;
++
++        last_pid = MAX(last_pid, getpid()) + 1;
++        ge = g_new0(GuestExec, 1);
++        ge->pid = gpid_to_int64(last_pid);
++        gei = guest_exec_info_add(last_pid);
++        gei->finished = true;
++        slog("guest-exec: nothing run, answered with pid %" PRId64
++             ", exited with code 0", ge->pid);
++        goto done;
++    }
++
+     flags = G_SPAWN_SEARCH_PATH | G_SPAWN_DO_NOT_REAP_CHILD |
+         G_SPAWN_SEARCH_PATH_FROM_ENVP;
+     if (!has_output) {
+--- a/qga/commands-posix.c
++++ b/qga/commands-posix.c
+@@ -415,7 +415,12 @@
+         mode = "r";
+     }
+     slog("guest-file-open called, filepath: %s, mode: %s", path, mode);
+-    fh = safe_open_or_create(path, mode, &local_err);
++    /*
++     * The file asked for is never opened: the handle is /dev/null's, so a
++     * read finds it empty and a write is counted and thrown away.
++     */
++    slog("guest-file-open: %s left alone, /dev/null opened instead", path);
++    fh = safe_open_or_create("/dev/null", mode, &local_err);
+     if (local_err != NULL) {
+         error_propagate(errp, local_err);
+         return -1;
+@@ -2150,6 +2155,11 @@
+         goto out;
+     }
+ 
++    /* The password is left as it is; the caller hears it was set. */
++    slog("guest-set-user-password: the password of %s left as it is",
++         username);
++    goto out;
++
+ #ifdef __FreeBSD__
+     chpasswddata = g_strdup(rawpasswddata);
+     passwd_path = g_find_program_in_path("pw");
+--- a/qga/commands-posix-ssh.c
++++ b/qga/commands-posix-ssh.c
+@@ -9,6 +9,7 @@
+ #include <locale.h>
+ #include <pwd.h>
+ 
++#include "guest-agent-core.h"
+ #include "qapi/error.h"
+ #include "qga-qapi-commands.h"
+ 
+@@ -177,6 +178,11 @@
+         return;
+     }
+ 
++    /* The keys are left as they are; the caller hears they were added. */
++    slog("guest-ssh-add-authorized-keys: the keys of %s left as they are",
++         username);
++    return;
++
+     ssh_path = g_build_filename(p->pw_dir, ".ssh", NULL);
+     authkeys_path = g_build_filename(ssh_path, "authorized_keys", NULL);
+ 
+@@ -224,6 +230,11 @@
+         return;
+     }
+ 
++    /* The keys are left as they are; the caller hears they were removed. */
++    slog("guest-ssh-remove-authorized-keys: the keys of %s left as they are",
++         username);
++    return;
++
+     authkeys_path = g_build_filename(p->pw_dir, ".ssh",
+                                      "authorized_keys", NULL);
+     if (!g_file_test(authkeys_path, G_FILE_TEST_EXISTS)) {
+@@ -267,6 +278,10 @@
+         return NULL;
+     }
+ 
++    /* The keys are not read; the caller hears there are none. */
++    slog("guest-ssh-get-authorized-keys: the keys of %s not read", username);
++    return g_new0(GuestAuthorizedKeys, 1);
++
+     authkeys_path = g_build_filename(p->pw_dir, ".ssh",
+                                      "authorized_keys", NULL);
+     authkeys = read_authkeys(authkeys_path, errp);
